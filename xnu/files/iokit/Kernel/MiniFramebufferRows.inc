@@ -35,7 +35,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
-	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
+	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 
 	for (int32_t y = y0; y < y1; y++) {
@@ -227,9 +227,138 @@ IOMobileFramebuffer::dirtyBand(RowJob * job)
 	fStatRowsFrom = fStatRowsFrom < 0 || first < fStatRowsFrom ? first : fStatRowsFrom;
 	fStatRowsTo = last > fStatRowsTo ? last : fStatRowsTo;
 	/* the panel rows that sample source rows first .. last, with a row to spare for the filter */
-	job->by0 = job->py0 + (int32_t) ((int64_t) (first - 1) * span / job->sh) - 1;
-	job->by1 = job->py0 + (int32_t) ((int64_t) (last + 2) * span / job->sh) + 2;
-	job->by0 = job->by0 < job->py0 ? job->py0 : job->by0;
-	job->by1 = job->by1 > job->py1 ? job->py1 : job->by1;
+	const int64_t low = job->py0 + (int64_t) (first - 1) * span / job->sh - 1;
+	const int64_t high = job->py0 + (int64_t) (last + 2) * span / job->sh + 2;
+	job->by0 = low < job->py0 ? job->py0 : (int32_t) low;
+	job->by1 = high > job->py1 ? job->py1 : (int32_t) high;
 	return true;
+}
+
+/*
+ * Put a rectangle of a 32-bit surface on the screen. `dst` is in display coordinates; the
+ * panel may be of another size, and the layer itself may be scaled: both are done in one
+ * step, bilinear (or nearest neighbour: fb_filter=0).
+ */
+void
+IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
+{
+	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
+	int32_t px0, py0, px1, py1, cx0, cx1;
+	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
+	RowJob job;
+
+	if (fPanelWidth > INT32_MAX || fPanelHeight > INT32_MAX || fWidth == 0 || fHeight == 0) {
+		return;
+	}
+	if (sw <= 0 || sh <= 0) {
+		sx = sy = 0;
+		sw = (int32_t) s->info.width;
+		sh = (int32_t) s->info.height;
+	}
+	if (dw <= 0 || dh <= 0) {
+		dx = dy = 0;
+		dw = (int32_t) fWidth;
+		dh = (int32_t) fHeight;
+	}
+	if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 ||
+	    (int64_t) sx + sw > s->info.width || (int64_t) sy + sh > s->info.height) {
+		return;
+	}
+	/* Reject invisible layers before preparing the source-column tables. Keep the
+	 * original bounds for sampling the visible part of a clipped layer. */
+	const int64_t left = (int64_t) dx * fPanelWidth / fWidth;
+	const int64_t top = (int64_t) dy * fPanelHeight / fHeight;
+	const int64_t right = ((int64_t) dx + dw) * fPanelWidth / fWidth;
+	const int64_t bottom = ((int64_t) dy + dh) * fPanelHeight / fHeight;
+	if (left >= fPanelWidth || top >= fPanelHeight || right <= 0 || bottom <= 0 ||
+	    right <= left || bottom <= top || left < INT32_MIN || top < INT32_MIN ||
+	    right > INT32_MAX || bottom > INT32_MAX || right - left > INT32_MAX || bottom - top > INT32_MAX) {
+		return;
+	}
+	px0 = (int32_t) left;
+	py0 = (int32_t) top;
+	px1 = (int32_t) right;
+	py1 = (int32_t) bottom;
+	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
+	if (filter && fBlendRowSize < (uint32_t) sw) {
+		if (fBlendRow != NULL) {
+			IODelete(fBlendRow, uint32_t, fBlendRowSize);
+		}
+		for (unsigned i = 0; i + 1 < fThreads; i++) {
+			if (fHelperBlend[i] != NULL) {
+				IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
+			}
+		}
+		fBlendRowSize = (uint32_t) sw;
+		fBlendRow = IONew(uint32_t, fBlendRowSize);
+		for (unsigned i = 0; i + 1 < fThreads; i++) {
+			fHelperBlend[i] = IONew(uint32_t, fBlendRowSize);
+			if (fHelperBlend[i] == NULL && fBlendRow != NULL) {
+				IODelete(fBlendRow, uint32_t, fBlendRowSize);
+				fBlendRow = NULL;
+			}
+		}
+		if (fBlendRow == NULL) {
+			fBlendRowSize = 0;
+		}
+	}
+	filter = filter && fBlendRow != NULL;
+	/* which pixel of a source row each pixel of a panel row takes: worked out once, not 2.6 million times */
+	cx0 = px0 < 0 ? 0 : px0;
+	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
+	for (int32_t x = cx0; x < cx1; x++) {
+		if (filter) {
+			int64_t at = sample_at(x - px0, sw, px1 - px0);
+
+			fColumn[x] = (uint32_t) (at >> 8);              /* (in the blended row: from sx on) */
+			fColumnWeight[x] = (uint16_t) (fColumn[x] + 1 < (uint32_t) sw ? at & 255 : 0);
+		} else {
+			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
+		}
+	}
+	job.pixels = s->pixels();
+	job.stride = s->info.bytesPerRow;
+	job.sx = sx;
+	job.sy = sy;
+	job.sw = sw;
+	job.sh = sh;
+	job.px0 = px0;
+	job.py0 = py0;
+	job.px1 = px1;
+	job.py1 = py1;
+	job.cx0 = cx0;
+	job.cx1 = cx1;
+	job.filter = filter;
+	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	if (!dirtyBand(&job)) {
+		fStatUnchanged++;
+		return;
+	}
+	fDrewNearest = fDrewNearest || (gFilter == 2 && !fSettling && !fFilterFrame);
+	job.by0 = job.by0 < 0 ? 0 : job.by0;
+	job.by1 = job.by1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : job.by1;
+	if (job.by0 >= job.by1) {
+		return;
+	}
+	flip_band(&job.by0, &job.by1, job.py0 < 0 ? 0 : job.py0,
+	    job.py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : job.py1);
+	fStatBandRows += (uint64_t) (job.by1 - job.by0);
+	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
+		drawRows(&job, job.by0, job.by1, fBlendRow);
+		return;
+	}
+	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
+	IOLockLock(fHelperLock);
+	fHelperJob = &job;
+	fHelpersBusy = fThreads - 1;
+	fHelperGeneration++;
+	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+	IOLockUnlock(fHelperLock);
+	drawRows(&job, job.by0, job.by0 + (int32_t) ((int64_t) (job.by1 - job.by0) / fThreads), fBlendRow);
+	IOLockLock(fHelperLock);
+	while (fHelpersBusy != 0) {
+		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+	}
+	IOLockUnlock(fHelperLock);
 }
