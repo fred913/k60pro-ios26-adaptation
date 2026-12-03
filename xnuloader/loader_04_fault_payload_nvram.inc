@@ -181,6 +181,8 @@ struct payload_info {
 	const uint8_t *kernel;
 	const uint8_t *ramdisk;
 	uint32_t ramdisk_size;
+	const uint8_t *ramdisk1;        /* "ramdisk1": becomes /dev/md1, the auxiliary disk */
+	uint32_t ramdisk1_size;
 	const char *cmdline;
 	uint64_t checkpoint;
 	uint64_t forced_base;
@@ -287,6 +289,9 @@ parse_payload(struct payload_info *pi, int verbose)
 		if (str_eq(e->name, "ramdisk")) {
 			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
 			pi->ramdisk_size = e->size;
+		} else if (str_eq(e->name, "ramdisk1")) {
+			pi->ramdisk1 = p + sizeof(*e);            /* becomes /dev/md1, the auxiliary disk */
+			pi->ramdisk1_size = e->size;
 		} else if (str_eq(e->name, "kernel")) {
 			pi->kernel = p + sizeof(*e);
 		} else if (str_eq(e->name, "cmdline")) {

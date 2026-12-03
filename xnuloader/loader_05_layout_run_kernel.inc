@@ -147,6 +147,7 @@ struct run_layout {
 	uint64_t kern_lo, kern_hi;
 	uint64_t rd_pa, rd_size;
 	uint64_t rd1_pa, rd1_size;   /* a second ramdisk when the resident one is not the payload's */
+	uint64_t rd2_pa, rd2_size;   /* the payload's "ramdisk1": /dev/md1 next to the payload root */
 	uint64_t res_pa, res_size;   /* where the resident image (and with it the staged rdfile) sits */
 	uint64_t dt_pa, ba_pa, top;
 	int rd_resident;
@@ -154,7 +155,7 @@ struct run_layout {
 
 static int
 plan_layout(uint64_t phys_base, uint64_t win_size, uint64_t vm_lo, uint64_t vm_hi, uint64_t ramdisk_size,
-    uint64_t resident_rd, uint64_t rdfile_size, struct run_layout *L)
+    uint64_t ramdisk1_size, uint64_t resident_rd, uint64_t rdfile_size, struct run_layout *L)
 {
 	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
 	uint64_t dt_max = 0x10000;
@@ -166,10 +167,26 @@ plan_layout(uint64_t phys_base, uint64_t win_size, uint64_t vm_lo, uint64_t vm_h
 	L->rd_size = (ramdisk_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	L->rd1_pa = 0;
 	L->rd1_size = 0;
+	L->rd2_pa = 0;
+	L->rd2_size = 0;
 	L->res_pa = 0;
 	L->res_size = 0;
 	L->rd_resident = 0;
 
+	if (ramdisk1_size != 0 && resident_rd != 0) {
+		print("layout: ramdisk1 and a resident image cannot be mixed\n");
+		return 0;
+	}
+	/* A second payload disk, /dev/md1, right after the payload root (K60 fdtest path): it
+	 * stays inside the kernel's static mapping alongside rd. */
+	if (ramdisk1_size != 0) {
+		L->rd2_pa = L->rd_pa + L->rd_size;
+		L->rd2_size = (ramdisk1_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+		if (L->rd2_pa < L->rd_pa) {
+			print("layout: ramdisk1 wraps the window\n");
+			return 0;
+		}
+	}
 	/* A resident image next to a payload ramdisk: two disks (which is which is decided where the device tree is written). */
 	if (resident_rd != 0) {
 		uint64_t res_pa = phys_base + RESIDENT_RD_OFFSET;
@@ -179,7 +196,7 @@ plan_layout(uint64_t phys_base, uint64_t win_size, uint64_t vm_lo, uint64_t vm_h
 			print("layout: resident image escapes the window\n");
 			return 0;
 		}
-		if (L->kern_hi + L->rd_size > res_pa) {
+		if (L->kern_hi + L->rd_size + L->rd2_size > res_pa) {
 			print("kernel and ramdisk overlap the resident image\n");
 			return 0;
 		}
@@ -202,7 +219,8 @@ plan_layout(uint64_t phys_base, uint64_t win_size, uint64_t vm_lo, uint64_t vm_h
 		}
 	}
 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
-	L->dt_pa = L->rd1_size != 0 ? L->rd1_pa + L->rd1_size : L->rd_pa + L->rd_size;
+	L->dt_pa = L->rd1_size != 0 ? L->rd1_pa + L->rd1_size :
+	    L->rd2_size != 0 ? L->rd2_pa + L->rd2_size : L->rd_pa + L->rd_size;
 	L->ba_pa = L->dt_pa + dt_max;
 	L->top = L->ba_pa + PAGE_SIZE_MAX;
 	if (L->ba_pa < L->dt_pa || L->top < L->ba_pa || L->top - phys_base > win_size) {
@@ -417,7 +435,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * the window is cleared and before the staged image is read from its partition (F10). */
 	struct run_layout L;
 
-	if (!plan_layout(phys_base, win_size, vm_lo, vm_hi, pi.ramdisk_size, resident_rd_size,
+	if (!plan_layout(phys_base, win_size, vm_lo, vm_hi, pi.ramdisk_size, pi.ramdisk1_size, resident_rd_size,
 	    resident_rd_size != 0 ? pi.rdfile_size : 0, &L)) {
 		return 0;
 	}
@@ -425,6 +443,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t rd_pa = L.rd_pa, rd_size = L.rd_size;
 	int rd_resident = L.rd_resident;
 	uint64_t rd1_pa = L.rd1_pa, rd1_size = L.rd1_size;
+	uint64_t rd2_pa = L.rd2_pa, rd2_size = L.rd2_size;
 	uint64_t dt_pa = L.dt_pa;
 	uint64_t ba_pa = L.ba_pa, top = L.top;
 
@@ -453,6 +472,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		memset((void *)rd_pa, 0, rd_size);
 		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
 		print("ramdisk at pa %x size %x\n", rd_pa, rd_size);
+	}
+	if (rd2_size != 0) {
+		memset((void *)rd2_pa, 0, rd2_size);
+		memcpy((void *)rd2_pa, pi.ramdisk1, pi.ramdisk1_size);
+		print("ramdisk1 at pa %x size %x: it is md1, the payload ramdisk stayed md0\n", rd2_pa, rd2_size);
 	}
 	if (rd1_size != 0) {
 		print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
@@ -771,6 +795,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (rd_size != 0 && rd1_size != 0) {
 		uint64_t second[2] = { rd_pa, rd_size };
+		dt_prop(&w, "RAMDisk1", second, sizeof(second));
+	} else if (rd2_size != 0) {
+		uint64_t second[2] = { rd2_pa, rd2_size };
 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
 	}
 	dt_end(&w);
