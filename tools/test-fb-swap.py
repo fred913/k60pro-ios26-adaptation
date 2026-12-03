@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the driver header against the 20F66 and 23G90 swap wire offsets."""
+"""Check swap wire offsets and recovery after an unfinished frame."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -93,18 +93,170 @@ int main(void)
 }
 '''
 
+QUEUE_SOURCE = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include "MiniFramebufferSwap.h"
+
+#define __unused [[maybe_unused]]
+#define NSEC_PER_MSEC 1000000
+#define kMillisecondScale NSEC_PER_MSEC
+#define SWAP_QUEUE 2
+#define SWAP_GPU_MS 500
+
+using AbsoluteTime = uint64_t;
+using wait_result_t = int;
+enum { THREAD_UNINT, THREAD_TIMED_OUT };
+struct Finished {};
+struct MiniIOSurface { uint32_t drawn; };
+struct IOMobileFramebuffer {
+    bool *fSwapLock;
+    uint8_t fSwap[SWAP_QUEUE][SWAP_SIZE]{};
+    MiniIOSurface *fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]{};
+    unsigned fSwapFirst = 0, fSwapsWaiting = 0, fStatLost = 0;
+    uint64_t fStatWaiting = 0;
+    bool fDrewNearest = false;
+    void presenter();
+    static void presenterMain(void *, wait_result_t);
+    void show(const uint8_t *, MiniIOSurface **);
+    void settle(const uint8_t *, MiniIOSurface **);
+};
+
+static IOMobileFramebuffer *framebuffer;
+static unsigned gFilter, queueDepth, submitted, wakeups;
+static uint64_t now;
+static std::vector<uint32_t> shown, settled, dropped;
+
+static uint32_t swapWord(const uint8_t *swap, unsigned offset)
+{
+    uint32_t word;
+    memcpy(&word, swap + offset, sizeof(word));
+    return word;
+}
+
+static void queue(uint32_t id)
+{
+    auto &fb = *framebuffer;
+    assert(*fb.fSwapLock && fb.fSwapsWaiting < SWAP_QUEUE);
+    unsigned slot = (fb.fSwapFirst + fb.fSwapsWaiting++) % SWAP_QUEUE;
+    assert(fb.fSwapSurfaces[slot][0] == nullptr);
+    memcpy(fb.fSwap[slot] + SWAP_ID, &id, sizeof(id));
+    fb.fSwapSurfaces[slot][0] = new MiniIOSurface{id};
+    submitted++;
+}
+
+static void IOLockLock(bool *lock) { assert(!*lock); *lock = true; }
+static void IOLockUnlock(bool *lock) { assert(*lock); *lock = false; }
+static void IOLockWakeup(bool *lock, void *, bool) { assert(*lock); wakeups++; }
+static void IOLockSleep(bool *lock, void *, int)
+{
+    assert(*lock);
+    if (submitted == 5)
+        throw Finished{};
+    queue(submitted + 1);
+    if (queueDepth == 2 && submitted < 5)
+        queue(submitted + 1);
+}
+static int IOLockSleepDeadline(bool *lock, void *, AbsoluteTime deadline, int)
+{
+    assert(*lock);
+    if (submitted == 3) {
+        queue(4);
+        return THREAD_UNINT;
+    }
+    now = std::max(now, deadline);
+    return THREAD_TIMED_OUT;
+}
+
+static uint64_t mach_absolute_time() { return now; }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *time) { *time = ns; }
+static void clock_interval_to_deadline(uint64_t count, uint64_t scale, AbsoluteTime *deadline)
+{
+    *deadline = now + count * scale;
+}
+static void redwood_tl(const char *, ...) {}
+static void MiniIOSurfaceClearKept() {}
+static void MiniIOSurfaceDrop(MiniIOSurface *surface)
+{
+    assert(!*framebuffer->fSwapLock);
+    dropped.push_back(surface->drawn);
+    delete surface;
+}
+static bool MiniIOSurfaceDrawn(MiniIOSurface *surface, unsigned milliseconds)
+{
+    assert(!*framebuffer->fSwapLock && framebuffer->fSwapsWaiting);
+    if (surface->drawn != 4)
+        return true;
+    now += milliseconds * NSEC_PER_MSEC;
+    return false;
+}
+
+#include "Presenter.inc"
+
+void IOMobileFramebuffer::show(const uint8_t *swap, MiniIOSurface **surfaces)
+{
+    uint32_t id = swapWord(swap, SWAP_ID);
+    assert(id != 4 && id == surfaces[0]->drawn && fSwapsWaiting && !*fSwapLock);
+    shown.push_back(id);
+    fDrewNearest = gFilter == 2 && !fFilterFrame;
+    now += NSEC_PER_MSEC;
+}
+
+void IOMobileFramebuffer::settle(const uint8_t *swap, MiniIOSurface **surfaces)
+{
+    uint32_t id = swapWord(swap, SWAP_ID);
+    assert(id == surfaces[0]->drawn && !*fSwapLock);
+    settled.push_back(id);
+}
+
+int main(int argc, char **)
+{
+    gFilter = argc == 1 ? 1 : 2;
+    queueDepth = argc == 3 ? 2 : 1;
+    now = NSEC_PER_MSEC;
+    bool locked = false;
+    IOMobileFramebuffer fb{&locked};
+    framebuffer = &fb;
+    try {
+        fb.presenter();
+        assert(false);
+    } catch (const Finished &) {}
+    assert((shown == std::vector<uint32_t>{1, 2, 3, 5}));
+    assert((settled == (gFilter == 2 ? std::vector<uint32_t>{3} : std::vector<uint32_t>{})));
+    std::sort(dropped.begin(), dropped.end());
+    assert((dropped == std::vector<uint32_t>{1, 2, 3, 4, 5}));
+    assert(!fb.fSwapsWaiting && fb.fSwapFirst == 1 && wakeups == 5);
+    assert(fb.fStatLost == 1 && fb.fStatWaiting == 500 * NSEC_PER_MSEC);
+    printf("fb queue depth=%u filter=%u: timeout retires the frame and allows later frames\n", queueDepth, gFilter);
+}
+'''
+
 
 def main():
-    with tempfile.TemporaryDirectory() as directory:
-        source = Path(directory) / "swap.cc"
-        executable = Path(directory) / "swap"
-        source.write_text(SOURCE)
-        subprocess.run([
-            "clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror", "-O1",
-            "-fsanitize=address,undefined", "-I", str(HEADER.parent),
-            str(source), "-o", str(executable),
-        ], check=True)
-        subprocess.run([str(executable)], check=True)
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        pacing = (HEADER.parent / "MiniFramebufferPacing.inc").read_text()
+        start = pacing.index("#define SETTLE_MS")
+        end = pacing.index("/*\n * The frame on the panel once more", start)
+        (directory / "Presenter.inc").write_text(pacing[start:end])
+        for name, body, cases in (
+            ("swap", SOURCE, [()]),
+            ("queue", QUEUE_SOURCE, [(), ("filter=2",), ("filter=2", "depth=2")]),
+        ):
+            source = directory / f"{name}.cc"
+            executable = directory / name
+            source.write_text(body)
+            subprocess.run([
+                "clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror", "-O1",
+                "-fsanitize=address,undefined", "-I", str(HEADER.parent),
+                str(source), "-o", str(executable),
+            ], check=True)
+            for args in cases:
+                subprocess.run([str(executable), *args], check=True, timeout=5)
 
 
 if __name__ == "__main__":

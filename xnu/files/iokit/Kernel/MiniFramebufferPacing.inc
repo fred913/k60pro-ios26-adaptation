@@ -130,13 +130,32 @@ IOMobileFramebuffer::presenter(void)
 				IOLockLock(fSwapLock);
 			}
 		}
-		drop_surfaces(surfaces);                /* the frame before, settled or not, is done with */
-		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
-		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
-		IOLockUnlock(fSwapLock);
-		{
-			uint64_t now = mach_absolute_time();
+		unsigned slot = fSwapFirst;
+		const uint8_t * pendingSwap = fSwap[slot];
+		MiniIOSurface * pendingSurfaces[SWAP_LAYERS];
 
+		memcpy(pendingSurfaces, fSwapSurfaces[slot], sizeof(pendingSurfaces));
+		IOLockUnlock(fSwapLock);
+
+		uint64_t began = mach_absolute_time();
+		bool ready = true;
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (pendingSurfaces[layer] != NULL && !MiniIOSurfaceDrawn(pendingSurfaces[layer], SWAP_GPU_MS)) {
+				static uint32_t refused;
+				if (refused++ < 4 || (refused & 63) == 0) {
+					redwood_tl("fb: swap %u surface %u unfinished after %u ms; previous frame retained (%u)\n",
+					    swapWord(pendingSwap, SWAP_ID), swapWord(pendingSwap, SWAP_SURFACE(layer)), SWAP_GPU_MS, refused);
+				}
+				ready = false;
+				break;
+			}
+		}
+		uint64_t now = mach_absolute_time();
+		fStatWaiting += now - began;
+		if (ready) {
+			drop_surfaces(surfaces);
+			memcpy(swap, pendingSwap, SWAP_SIZE);
+			memcpy(surfaces, pendingSurfaces, sizeof(surfaces));
 			fFastFrames = (lastFrame != 0 && now - lastFrame <= settleTicks) ? fFastFrames + 1 : 0;
 			fFilterFrame = fFastFrames < FAST_FRAMES;
 			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
@@ -146,12 +165,26 @@ IOMobileFramebuffer::presenter(void)
 			show(swap, surfaces);
 			lastFrame = mach_absolute_time();
 		}
-		/* (a frame that drew nothing leaves the rows of the one before, so an unsettled panel stays so) */
-		unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
-		if (unsettled) {
-			clock_interval_to_deadline(SETTLE_MS, kMillisecondScale, &deadline);
+		/* Only the presenter can retire the occupied slot. Release it after the
+		 * copy or timeout so the producer cannot reuse a surface mid-frame. */
+		IOLockLock(fSwapLock);
+		bzero(fSwapSurfaces[slot], sizeof(fSwapSurfaces[slot]));
+		fSwapFirst = (slot + 1) % SWAP_QUEUE;
+		fSwapsWaiting--;
+		fStatLost += !ready;
+		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		IOLockUnlock(fSwapLock);
+
+		if (ready) {
+			/* An unchanged frame leaves the rows of the preceding frame. */
+			unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
+			if (unsettled) {
+				clock_interval_to_deadline(SETTLE_MS, kMillisecondScale, &deadline);
+			} else {
+				drop_surfaces(surfaces);
+			}
 		} else {
-			drop_surfaces(surfaces);
+			drop_surfaces(pendingSurfaces);
 		}
 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
 	}

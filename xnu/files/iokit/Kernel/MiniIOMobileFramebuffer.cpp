@@ -78,7 +78,7 @@ enum {
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
-#define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
+#define SWAP_GPU_MS             500                     /* an unfinished frame is dropped after this wait */
 #define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -234,7 +234,7 @@ public:
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
 	 * and copies it there, and whoever made the frame is back at the next one meanwhile. A swap
-	 * keeps its place in the queue until its pixels are copied, and the swap after it is held in
+	 * keeps its place until it is copied or dropped, and the swap after it is held in
 	 * SwapEnd while the queue is full. iOS 26's CoreAnimation draws into two surfaces in turn
 	 * (the swap log's surfaces 1 and 2): with two swaps queued (fb_queue=2) it can be drawing into
 	 * a surface whose frame the panel has not had yet; with one, the default, SwapEnd for the
@@ -660,26 +660,11 @@ void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
-	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
+	uint64_t began = mach_absolute_time(), nanos, ready = began, shown, drawn;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
 	bool report;
 
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
-			/* Keep the last completed frame. Reading a surface while the GPU is
-			 * writing it produced the observed flicker and partially drawn frames. */
-			static uint32_t refused;
-			if (refused++ < 4 || (refused & 63) == 0)
-				redwood_tl("fb: swap %u surface %u unfinished after %u ms; previous frame retained (%u)\n",
-				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS, refused);
-			fStatWaiting += mach_absolute_time() - began;
-			fStatLost++;
-			return;
-		}
-	}
-	fStatWaiting += mach_absolute_time() - began;
-	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
 		uint64_t period, aim, next;
 
@@ -785,12 +770,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (recorded != NULL) {
 		record(recorded);
 	}
-	/* its pixels copied (and recorded): the swap after it may be handed over */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
 	fSwapsShown++;
 	redwood_frames_shown = fSwapsShown;      /* (kern.redwood.frames: what a control run watches) */
 	if (gTouchLat) {
@@ -814,16 +793,23 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (nanos >= 5 * NSEC_PER_SEC) {
 		uint64_t drawing, waiting, beat;
 		unsigned different;
+		uint32_t held, lost, late;
 
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
+		IOLockLock(fSwapLock);
+		held = fStatHeld;
+		lost = fStatLost;
+		late = fStatSwapsLate;
+		fStatHeld = fStatLost = fStatSwapsLate = 0;
+		IOLockUnlock(fSwapLock);
 		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
-		    fStatHeld, fStatLost, fStatSwapsLate);
+		    held, lost, late);
 		if (gRows) {
 			IOLog("MiniIOMobileFramebuffer: %u of the frames had no row changed; %llu panel rows drawn a frame; "
 			    "source rows %d to %d changed; %u drawn whole unhashed\n", fStatUnchanged, fStatBandRows / fStatFrames,
@@ -839,7 +825,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatUnchanged = fStatUnhashed = 0;
 		fStatBandRows = 0;
 		fStatRowsFrom = fStatRowsTo = -1;
-		fStatSwapsLate = 0;
 		for (different = 0; different < 8 && fStatSurfaces[different] != 0; different++) {
 		}
 		if (different == 8 && fStatFrames > 8) {
@@ -854,7 +839,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    fStatSurfaces[4], made, making, again, freed, freeing);
 		}
 		bzero(fStatSurfaces, sizeof(fStatSurfaces));
-		fStatHeld = fStatLost = fStatOnBeat = 0;
+		fStatOnBeat = 0;
 		fStatWaiting = fStatBeatWait = 0;
 		reportFrameTimes();
 		if (fDiff) {

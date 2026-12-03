@@ -141,6 +141,7 @@ int main(void)
     old = one(reference, 1125, 2436, 1156, 2510, 0, 1156, 0, 2510, 0, 0, panel, 10);
     now = one(vector, 1125, 2436, 1156, 2510, 0, 1156, 0, 2510, 0, 0, panel, 10);
     printf("fb scale: ok; a frame on this host %.2f ms before, %.2f ms now\n", old, now);
+    free(panel);
     return 0;
 }
 '''
