@@ -256,11 +256,25 @@ static struct {
 } contact[GOODIX_MAX_TOUCHES];
 static uint32_t flip;           /* boot-arg touch_flip: 1 = mirror left-right, 2 = mirror top-bottom */
 
-static void
+static bool
 goodix_report(const uint8_t *touches, uint32_t count)
 {
 	static unsigned shown;
 
+	if (board_socrates) {
+		uint32_t ids = 0;
+		for (uint32_t i = 0; i < count; i++) {
+			uint8_t status = touches[8 * i];
+			uint32_t id = status >> 4, kind = status & 0xf;
+			if (kind == 1 || kind == 3) { /* stylus */
+				continue;
+			}
+			if (id >= GOODIX_MAX_TOUCHES || (ids & (1u << id))) {
+				return false;
+			}
+			ids |= 1u << id;
+		}
+	}
 	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
 		contact[i].seen = false;
 	}
@@ -298,16 +312,17 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		contact[id].x = x;
 		contact[id].y = y;
 	}
-	/* a finger that is no longer in the report has lifted; missed >= 2 triggers UP */
+	/* Socrates sends complete contact frames. Legacy boards keep their debounce. */
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
 		if (contact[id].down && !contact[id].seen) {
-			if (++contact[id].missed >= 2) {
+			if (board_socrates || ++contact[id].missed >= 2) {
 				contact[id].down = false;
 				contact[id].missed = 0;
 				redwood_touch_post(REDWOOD_TOUCH_UP, id, contact[id].x, contact[id].y);
 			}
 		}
 	}
+	return true;
 }
 
 static bool
@@ -354,6 +369,9 @@ goodix_poll(void)
 	if (report[0] & GOODIX_STATUS_REQUEST) {
 		if ((report[2] & 0xf) == GOODIX_REQUEST_RESET || report[2] == GOODIX_REQUEST_RESET) {
 			printf("goodix: the chip asks to be reset\n");
+			if (board_socrates) {
+				goodix_report(NULL, 0);
+			}
 			touch_reset();
 			goodix_coordinate_mode();
 		}
@@ -362,14 +380,13 @@ goodix_poll(void)
 	if (!(report[0] & GOODIX_STATUS_TOUCH)) {
 		return;
 	}
-	if (count > GOODIX_MAX_TOUCHES || (count && !goodix_checksum_ok(report + 8, count * 8 + 2))) {
+	if (count > GOODIX_MAX_TOUCHES || (count && !goodix_checksum_ok(report + 8, count * 8 + 2)) ||
+	    !goodix_report(report + 8, count)) {
 		seen.bad++;
 		if (bad++ < 8) {
 			printf("goodix: bad report (%u touches)\n", count);
 		}
-		return;
 	}
-	goodix_report(report + 8, count);
 }
 
 #include "redwood_focaltech_private.h"
