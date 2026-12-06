@@ -13,7 +13,9 @@
  *            in the trust cache and flags them as platform binaries.
  *            launchd panics if a system daemon is not one. There is no
  *            trust cache here, so every ad hoc signed binary is taken for
- *            a platform binary. Unsigned programs (our own) are not.
+ *            a platform binary, except applications installed under
+ *            /private/var/containers/Bundle that do not declare
+ *            platform-application. Unsigned programs (our own) are not.
  *
  *   Sandbox  Every query (may this process look up that service?) is
  *            answered "allowed", and every request to apply a profile
@@ -28,12 +30,14 @@
 #include <sys/errno.h>
 #include <sys/kpi_socket.h>
 #include <sys/priv.h>
+#include <sys/kauth.h>
 #include <sys/proc_internal.h>
 #include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
 #include <libkern/libkern.h>
 #include <kern/startup.h>
 #include <kern/task.h>
+#include <kern/kalloc.h>
 #include <mach/vm_param.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
@@ -44,9 +48,45 @@
 #include <security/mac_policy.h>
 
 void minimac_policy_init(void);
+extern void miniamfi_blob_entitlements_init(struct cs_blob *cs_blob);
+extern kern_return_t miniamfi_osent_boolean(const void *os_entitlements, const char *name);
+
+#define MINIAMFI_INSTALLED_BUNDLES      "/private/var/containers/Bundle/"
+#define MINIAMFI_PLATFORM_APPLICATION   "platform-application"
+
+/*
+ * On a device the trust cache holds only the operating system's code, so an application
+ * installed into the data volume is never a platform binary by its hash. Original TrollStore
+ * signs such applications through the CoreTrust bypass, and only those that declare
+ * platform-application (TrollStore and its root helper) run as platform binaries. Taking every
+ * installed application for one gave it platform restrictions version 3 and the enhanced IPC
+ * policy (imgact_setup_platform_restrictions(), ipc_policy_for_task()); under that policy a
+ * crash reporter's task_set_exception_ports() without an identity-protected behavior is a fatal
+ * EXC_GUARD (Weibo 16.11.0 is killed while its first scene is created).
+ */
+static bool
+miniamfi_is_installed_application(struct vnode *vp)
+{
+	char *path;
+	int len = MAXPATHLEN;
+	bool installed = false;
+
+	if (vp == NULL) {
+		return false;
+	}
+	path = kalloc_data(MAXPATHLEN, Z_WAITOK);
+	if (path == NULL) {
+		return false;
+	}
+	if (vn_getpath(vp, path, &len) == 0) {
+		installed = strncmp(path, MINIAMFI_INSTALLED_BUNDLES, sizeof(MINIAMFI_INSTALLED_BUNDLES) - 1) == 0;
+	}
+	kfree_data(path, MAXPATHLEN);
+	return installed;
+}
 
 static int
-miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
+miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
     struct cs_blob *cs_blob, unsigned int *cs_flags, __unused unsigned int *signer_type, __unused int flags,
     __unused unsigned int platform, __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
 {
@@ -54,13 +94,57 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
 		return 0;
 	}
 	/*
-	 * Accepting a signature is what marks the process as signed; the
-	 * kernel consults the signature of a process only when that is set.
+	 * Accepting a signature marks the process as signed and its embedded
+	 * entitlements as validated; populate csb_entitlements while tmp_blob
+	 * is still mutable prior to RO-zone commit.
 	 */
-	*cs_flags |= CS_SIGNED;
-	if (*cs_flags & CS_ADHOC) {
-		*cs_flags |= CS_PLATFORM_BINARY;
+	*cs_flags |= CS_SIGNED | CS_ENTITLEMENTS_VALIDATED;
+	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+		miniamfi_blob_entitlements_init(cs_blob);
 	}
+	if (*cs_flags & CS_ADHOC) {
+		void *entitlements = csblob_os_entitlements_get(cs_blob);
+
+		if (!miniamfi_is_installed_application(vp) ||
+		    (entitlements != NULL &&
+		    miniamfi_osent_boolean(entitlements, MINIAMFI_PLATFORM_APPLICATION) == KERN_SUCCESS)) {
+			*cs_flags |= CS_PLATFORM_BINARY;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Security.framework SecTaskEntitlementsValidated checks either
+ * (CS_VALID | CS_KILL | CS_ENTITLEMENTS_VALIDATED) or
+ * (CS_DEBUGGED | CS_ENTITLEMENTS_VALIDATED), and csops entitlement queries
+ * require (CS_VALID | CS_DEBUGGED). CS_KILL would make cs_invalid_page() kill
+ * the process at the first page that fails validation; CS_DEBUGGED is the flag
+ * XNU itself gives a process allowed to run with invalid pages
+ * (cs_allow_invalid()) and satisfies the same checks. It is set from the
+ * launch-constraints hook, which process_signature() calls right after it
+ * installs the new image's flags, before posix_spawn() returns to the spawner.
+ */
+static void
+miniamfi_mark_entitlements_usable(proc_t p)
+{
+	if (p == PROC_NULL) {
+		return;
+	}
+	proc_lock(p);
+	if ((proc_getcsflags(p) & CS_ENTITLEMENTS_VALIDATED) != 0) {
+		proc_csflags_set(p, CS_DEBUGGED);
+	}
+	proc_unlock(p);
+}
+
+static int
+miniamfi_proc_check_launch_constraints(proc_t curr_p, __unused pid_t original_parent_id,
+    __unused pid_t responsible_pid, __unused void *macpolicyattr, __unused size_t macpolicyattrlen,
+    __unused launch_constraint_data_t lcd, __unused char **fatal_failure_desc,
+    __unused size_t *fatal_failure_desc_len)
+{
+	miniamfi_mark_entitlements_usable(curr_p);
 	return 0;
 }
 
@@ -190,6 +274,7 @@ miniamfi_policy_syscall(__unused struct proc *p, int call, user_addr_t arg)
 
 static const struct mac_policy_ops miniamfi_ops = {
 	.mpo_vnode_check_signature = miniamfi_vnode_check_signature,
+	.mpo_proc_check_launch_constraints = miniamfi_proc_check_launch_constraints,
 	.mpo_policy_syscall = miniamfi_policy_syscall,
 };
 

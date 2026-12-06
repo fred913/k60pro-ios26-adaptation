@@ -75,7 +75,7 @@ The error was there before any of our changes.
 | `iokit/Kernel/GenericARMPE.cpp` | the platform expert and the CPU |
 | `iokit/Kernel/MiniIOSurface.*`, `MiniIOMobileFramebuffer.cpp`, `MiniAppleKeyStore.cpp` | replacements for closed drivers: surfaces, the display (scaled to the panel, with screen recording), the key store |
 | `bsd/miscfs/apfs/`, `bsd/miscfs/ramfs/` | our file systems: APFS (the root on flash and the images in memory) and a writable file system in memory |
-| `bsd/kern/kern_minimac.c`, `libkern/amfi/` | AMFI and Sandbox stand-ins (MAC policies), entitlements from the program's signature |
+| `bsd/kern/kern_minimac.c`, `libkern/amfi/` | AMFI and Sandbox stand-ins (MAC policies), entitlements read from the program's signature and reported as validated |
 | `bsd/dev/redwood_input.c`, `redwood_goodix.c`, `redwood_virtio_input.c` | input: `/dev/redwood-touch`, the Goodix GT9916 driver (SPI bit-banged over GPIO), virtio-input for QEMU |
 | `bsd/dev/redwood_cpufreq.c` | CPU frequency (Qualcomm EPSS) |
 | `bsd/dev/redwood_net.c`, `bsd/sys/redwood_net.h`, `redwood_virtio_net.c` | the network interface `en0` on the kernel's network KPI (without IONetworkingFamily) and the boundary between it and whatever carries the frames (a "link": three functions in `redwood_net.h`); the first link is virtio-net for QEMU |
